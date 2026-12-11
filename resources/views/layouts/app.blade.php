@@ -58,6 +58,40 @@
     @endif
 
     <script> feather.replace();</script>
+    <script>
+        async function copyReferralCode(button, code) {
+            let copied = false;
+
+            try {
+                await navigator.clipboard.writeText(code);
+                copied = true;
+            } catch (error) {
+                const textarea = document.createElement('textarea');
+                textarea.value = code;
+                textarea.setAttribute('readonly', '');
+                textarea.style.position = 'fixed';
+                textarea.style.opacity = '0';
+                document.body.appendChild(textarea);
+                textarea.select();
+                copied = document.execCommand('copy');
+                document.body.removeChild(textarea);
+            }
+
+            if (!copied) return;
+
+            const label = button.querySelector('span');
+            const originalText = label.textContent;
+            label.textContent = 'Kode Tersalin';
+            button.classList.remove('text-indigo-700', 'bg-indigo-50', 'border-indigo-200');
+            button.classList.add('text-emerald-700', 'bg-emerald-50', 'border-emerald-200');
+
+            window.setTimeout(() => {
+                label.textContent = originalText;
+                button.classList.remove('text-emerald-700', 'bg-emerald-50', 'border-emerald-200');
+                button.classList.add('text-indigo-700', 'bg-indigo-50', 'border-indigo-200');
+            }, 1800);
+        }
+    </script>
     <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
     <script src="https://unpkg.com/alpinejs@3.x.x/dist/cdn.min.js" defer></script>
 

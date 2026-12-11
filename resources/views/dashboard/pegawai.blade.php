@@ -73,7 +73,7 @@
                             </h3>
                             <p class="text-sm text-gray-600 leading-relaxed">
                                 @if($akt->is_active)
-                                    Kode referal harian telah dikonfirmasi. Saat pertama kali Anda masuk ke zona kerja, kamera otomatis mengunci ciri-ciri penampilan Anda hari ini agar tidak mendeteksi orang lain.
+                                    Kode referal harian telah dikonfirmasi. Saat pertama kali Anda masuk ke zona kerja, kamera otomatis mengenali &amp; mengunci ciri-ciri penampilan Anda agar tidak mendeteksi orang lain, dan otomatis di-reset setiap kali monitoring dihentikan.
                                 @else
                                     Silakan input <strong>Kode Referal Harian</strong> yang tertera di samping sebelum melakukan absensi kamera. <strong>Apabila belum diinput, zona Anda berstatus Disable dan sistem tidak akan mencatat kehadiran.</strong>
                                 @endif
@@ -84,6 +84,13 @@
                             <div class="bg-white px-5 py-3.5 rounded-xl border border-gray-200 shadow-2xs text-center">
                                 <p class="text-[11px] font-bold uppercase tracking-wider text-gray-400">Kode Referal Anda Hari Ini</p>
                                 <p class="text-2xl font-mono font-black tracking-widest text-indigo-700 mt-0.5 select-all">{{ $akt->kode_referal }}</p>
+                                <button type="button"
+                                        onclick="copyReferralCode(this, @js($akt->kode_referal))"
+                                        class="mt-2 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg transition cursor-pointer"
+                                        aria-label="Salin kode referal">
+                                    <i data-feather="copy" class="w-3.5 h-3.5"></i>
+                                    <span>Salin Kode</span>
+                                </button>
                             </div>
 
                             @if(!$akt->is_active)

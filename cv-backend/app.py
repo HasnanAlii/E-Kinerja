@@ -7,7 +7,13 @@ sys.path.append(os.path.abspath(os.path.dirname(__file__)))
 
 from config.database import SessionLocal, engine
 from models.models import Base, User, PegawaiDetail, Kehadiran, CctvMonitoringLog, DeteksiAktivitas, ZonaKamera, ZonaAktivasiHarian
-from ai.vision import process_frame_zone, process_frame_zone_simulated, SLOT_COLORS_HEX, reset_detection_state
+from ai.vision import (
+    process_frame_zone,
+    process_frame_zone_simulated,
+    SLOT_COLORS_HEX,
+    reset_detection_state,
+    reset_visual_features,
+)
 
 # Create tables on startup
 Base.metadata.create_all(bind=engine)
@@ -19,15 +25,36 @@ def get_db():
     return SessionLocal()
 
 
+def _get_zone_states(db, today=None):
+    """Return real-time activation & visual-lock status for all configured zones."""
+    today = today or datetime.date.today()
+    zones = db.query(ZonaKamera).all()
+    aktivasi_rows = db.query(ZonaAktivasiHarian).filter(
+        ZonaAktivasiHarian.tanggal == today
+    ).all()
+    aktivasi_map = {a.pegawai_id: a for a in aktivasi_rows}
+    states = {}
+    for z in zones:
+        akt = aktivasi_map.get(z.pegawai_id)
+        states[str(z.pegawai_id)] = {
+            "is_zone_active": bool(akt and akt.is_active),
+            "has_visual_lock": bool(akt and akt.ciri_visual),
+        }
+    return states
+
+
 # ─── PERSISTENT BACKGROUND MONITORING ENGINE ─────────────────────────────────
 # Keeps surveillance running even if the browser reloads, switches pages, or logs out.
 # Only stops when /api/stop-monitoring is explicitly called.
 _MONITOR_LOCK = threading.Lock()
+_FRAME_LOCK = threading.Lock()
 _MONITOR_STATE = {
     "active": False,
     "simulate": False,
     "started_at": None,
     "last_browser_frame_ts": 0.0,
+    "last_stopped_ts": 0.0,
+    "session_id": 0,
     "detected_count": 0,
     "detections": [],
     "annotated_image": None,
@@ -63,6 +90,7 @@ def _background_monitoring_worker():
                     break
                 last_browser_ts = _MONITOR_STATE["last_browser_frame_ts"]
                 force_sim = _MONITOR_STATE["simulate"]
+                current_session_id = _MONITOR_STATE["session_id"]
 
             now_ts = time.time()
             # If browser is actively sending frames (< 2.0s ago), let browser feed drive it
@@ -96,28 +124,32 @@ def _background_monitoring_worker():
                 use_sim = True
                 frame = _make_simulation_frame()
 
-            db = get_db()
-            try:
-                if use_sim:
-                    annotated, detections, count = process_frame_zone_simulated(db, frame)
-                else:
-                    annotated, detections, count = process_frame_zone(db, frame)
-
-                b64_img = None
-                if use_sim:
-                    _, buf = cv2.imencode('.jpg', annotated, [cv2.IMWRITE_JPEG_QUALITY, 70])
-                    b64_img = f"data:image/jpeg;base64,{base64.b64encode(buf).decode('utf-8')}"
-
+            with _FRAME_LOCK:
                 with _MONITOR_LOCK:
-                    if _MONITOR_STATE["active"]:
-                        _MONITOR_STATE["detected_count"] = count
-                        _MONITOR_STATE["detections"] = detections
-                        if b64_img:
-                            _MONITOR_STATE["annotated_image"] = b64_img
-            except Exception as e:
-                print(f"[BackgroundMonitor] Error: {e}")
-            finally:
-                db.close()
+                    if not _MONITOR_STATE["active"] or _MONITOR_STATE["session_id"] != current_session_id:
+                        break
+                db = get_db()
+                try:
+                    if use_sim:
+                        annotated, detections, count = process_frame_zone_simulated(db, frame)
+                    else:
+                        annotated, detections, count = process_frame_zone(db, frame)
+
+                    b64_img = None
+                    if use_sim:
+                        _, buf = cv2.imencode('.jpg', annotated, [cv2.IMWRITE_JPEG_QUALITY, 70])
+                        b64_img = f"data:image/jpeg;base64,{base64.b64encode(buf).decode('utf-8')}"
+
+                    with _MONITOR_LOCK:
+                        if _MONITOR_STATE["active"] and _MONITOR_STATE["session_id"] == current_session_id:
+                            _MONITOR_STATE["detected_count"] = count
+                            _MONITOR_STATE["detections"] = detections
+                            if b64_img:
+                                _MONITOR_STATE["annotated_image"] = b64_img
+                except Exception as e:
+                    print(f"[BackgroundMonitor] Error: {e}")
+                finally:
+                    db.close()
 
             time.sleep(0.45)
     finally:
@@ -290,6 +322,7 @@ def monitoring_status():
             "active": _MONITOR_STATE["active"],
             "simulate": _MONITOR_STATE["simulate"],
             "started_at": _MONITOR_STATE["started_at"],
+            "session_id": _MONITOR_STATE["session_id"],
             "detected_count": _MONITOR_STATE["detected_count"],
             "detections": _MONITOR_STATE["detections"]
         })
@@ -297,16 +330,43 @@ def monitoring_status():
 
 @app.route('/api/start-monitoring', methods=['POST'])
 def start_monitoring():
-    """Explicitly start persistent monitoring session."""
+    """
+    Explicitly start persistent monitoring session.
+    When starting a fresh session (was inactive and resume=False), resets any leftover
+    visual signatures so the system always learns the first person entering each zone.
+    """
     data = request.json or {}
     simulate = bool(data.get('simulate', False))
-    _ensure_background_worker(simulate=simulate)
+    resume = bool(data.get('resume', False))
+
+    visual_reset_count = 0
+    with _FRAME_LOCK:
+        with _MONITOR_LOCK:
+            was_active = _MONITOR_STATE["active"]
+            if not was_active:
+                _MONITOR_STATE["session_id"] += 1
+
+        if not was_active and not resume:
+            db = get_db()
+            try:
+                visual_reset_count = reset_visual_features(db)
+                db.commit()
+            except Exception as e:
+                db.rollback()
+                print(f"[StartMonitor] Visual reset error: {e}")
+            finally:
+                db.close()
+
+        _ensure_background_worker(simulate=simulate)
+
     with _MONITOR_LOCK:
         return jsonify({
             "success": True,
             "active": _MONITOR_STATE["active"],
             "simulate": _MONITOR_STATE["simulate"],
-            "started_at": _MONITOR_STATE["started_at"]
+            "started_at": _MONITOR_STATE["started_at"],
+            "session_id": _MONITOR_STATE["session_id"],
+            "visual_reset_count": visual_reset_count
         })
 
 
@@ -315,7 +375,7 @@ def start_monitoring():
 def process_frame():
     """
     Process a camera frame using zone-based employee recognition.
-    Body: { image: <base64 JPEG>, simulate: bool }
+    Body: { image: <base64 JPEG>, simulate: bool, session_id?: int }
     """
     data = request.json
     if not data or 'image' not in data:
@@ -323,53 +383,75 @@ def process_frame():
 
     img_b64 = data['image']
     simulate = data.get('simulate', False)
-
-    # Mark persistent monitoring active & update browser heartbeat timestamp
-    with _MONITOR_LOCK:
-        _MONITOR_STATE["last_browser_frame_ts"] = time.time()
-    _ensure_background_worker(simulate=simulate)
+    req_session_id = data.get('session_id')
 
     if ',' in img_b64:
         img_b64 = img_b64.split(',')[1]
 
-    db = get_db()
     try:
         img_bytes = base64.b64decode(img_b64)
         np_arr = np.frombuffer(img_bytes, np.uint8)
         frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+    except Exception:
+        return jsonify({"error": "Invalid image"}), 400
 
-        if frame is None:
-            return jsonify({"error": "Invalid image"}), 400
+    if frame is None:
+        return jsonify({"error": "Invalid image"}), 400
 
-        if simulate:
-            annotated, detections, count = process_frame_zone_simulated(db, frame)
-        else:
-            annotated, detections, count = process_frame_zone(db, frame)
-
-        # Return annotated_image only if requested or in simulation mode to save bandwidth
-        include_image = data.get('include_image', True)
-        b64_img = None
-        if include_image or simulate:
-            _, buf = cv2.imencode('.jpg', annotated, [cv2.IMWRITE_JPEG_QUALITY, 72])
-            b64_img = f"data:image/jpeg;base64,{base64.b64encode(buf).decode('utf-8')}"
-
+    with _FRAME_LOCK:
         with _MONITOR_LOCK:
-            _MONITOR_STATE["detected_count"] = count
-            _MONITOR_STATE["detections"] = detections
-            if b64_img:
-                _MONITOR_STATE["annotated_image"] = b64_img
+            is_active = _MONITOR_STATE["active"]
+            cur_session_id = _MONITOR_STATE["session_id"]
+            last_stopped = _MONITOR_STATE["last_stopped_ts"]
 
-        return jsonify({
-            "success": True,
-            "detected_count": count,
-            "detections": detections,
-            "annotated_image": b64_img
-        })
-    except Exception as e:
-        import traceback; traceback.print_exc()
-        return jsonify({"error": str(e)}), 500
-    finally:
-        db.close()
+            # Reject stale/in-flight frames sent before or after /api/stop-monitoring
+            if req_session_id is not None:
+                if (not is_active) or (int(req_session_id) != cur_session_id):
+                    return jsonify({"success": False, "stopped": True})
+            elif (not is_active) and (time.time() - last_stopped < 3.0):
+                return jsonify({"success": False, "stopped": True})
+
+            _MONITOR_STATE["last_browser_frame_ts"] = time.time()
+
+        _ensure_background_worker(simulate=simulate)
+
+        db = get_db()
+        try:
+            if simulate:
+                annotated, detections, count = process_frame_zone_simulated(db, frame)
+            else:
+                annotated, detections, count = process_frame_zone(db, frame)
+
+            zone_states = _get_zone_states(db)
+
+            # Return annotated_image only if requested or in simulation mode to save bandwidth
+            include_image = data.get('include_image', True)
+            b64_img = None
+            if include_image or simulate:
+                _, buf = cv2.imencode('.jpg', annotated, [cv2.IMWRITE_JPEG_QUALITY, 72])
+                b64_img = f"data:image/jpeg;base64,{base64.b64encode(buf).decode('utf-8')}"
+
+            with _MONITOR_LOCK:
+                if _MONITOR_STATE["active"]:
+                    _MONITOR_STATE["detected_count"] = count
+                    _MONITOR_STATE["detections"] = detections
+                    if b64_img:
+                        _MONITOR_STATE["annotated_image"] = b64_img
+                active_session_id = _MONITOR_STATE["session_id"]
+
+            return jsonify({
+                "success": True,
+                "session_id": active_session_id,
+                "detected_count": count,
+                "detections": detections,
+                "zone_states": zone_states,
+                "annotated_image": b64_img
+            })
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            return jsonify({"error": str(e)}), 500
+        finally:
+            db.close()
 
 
 # ─── STATS ───────────────────────────────────────────────────────────────────
@@ -581,9 +663,11 @@ def get_efektivitas(pegawai_id, tanggal):
 @app.route('/api/stop-monitoring', methods=['POST'])
 def stop_monitoring():
     """
-    Called ONLY when the supervisor explicitly clicks 'Hentikan Pengawasan'.
+    Called ONLY when the supervisor explicitly clicks 'Hentikan Monitoring'.
     Stops the persistent background worker, resets CCTV status of all employees
-    back to 'belum_terdeteksi', and clears last_seen so the live ticker freezes.
+    back to 'belum_terdeteksi', clears last_seen so the live ticker freezes,
+    and ALWAYS resets saved visual appearance features (ciri_visual, snapshot_wajah,
+    first_entered_at) so the next session learns whoever enters each zone first.
     """
     with _MONITOR_LOCK:
         _MONITOR_STATE["active"] = False
@@ -592,33 +676,40 @@ def stop_monitoring():
         _MONITOR_STATE["detected_count"] = 0
         _MONITOR_STATE["detections"] = []
         _MONITOR_STATE["annotated_image"] = None
+        _MONITOR_STATE["session_id"] += 1
+        _MONITOR_STATE["last_stopped_ts"] = time.time()
 
-    db = get_db()
-    today = datetime.date.today()
-    try:
-        logs = db.query(CctvMonitoringLog).filter(
-            CctvMonitoringLog.tanggal == today
-        ).all()
+    with _FRAME_LOCK:
+        db = get_db()
+        today = datetime.date.today()
+        try:
+            logs = db.query(CctvMonitoringLog).filter(
+                CctvMonitoringLog.tanggal == today
+            ).all()
 
-        reset_count = 0
-        for log in logs:
-            if log.status_terakhir in ('di_meja', 'keluar_ruangan'):
-                log.status_terakhir = 'belum_terdeteksi'
-                log.last_seen = None      # stop the live ticker
-                reset_count += 1
+            reset_count = 0
+            for log in logs:
+                if log.status_terakhir in ('di_meja', 'keluar_ruangan'):
+                    log.status_terakhir = 'belum_terdeteksi'
+                    log.last_seen = None      # stop the live ticker
+                    reset_count += 1
 
-        reset_detection_state()
-        db.commit()
-        return jsonify({
-            "success": True,
-            "message": f"Pengawasan dihentikan. {reset_count} status pegawai direset.",
-            "reset_count": reset_count
-        })
-    except Exception as e:
-        db.rollback()
-        return jsonify({"error": str(e)}), 500
-    finally:
-        db.close()
+            visual_reset_count = reset_visual_features(db)
+            db.commit()
+            return jsonify({
+                "success": True,
+                "message": (
+                    f"Pengawasan dihentikan. {reset_count} status pegawai & "
+                    f"{visual_reset_count} ciri visual direset."
+                ),
+                "reset_count": reset_count,
+                "visual_reset_count": visual_reset_count
+            })
+        except Exception as e:
+            db.rollback()
+            return jsonify({"error": str(e)}), 500
+        finally:
+            db.close()
 
 
 if __name__ == '__main__':

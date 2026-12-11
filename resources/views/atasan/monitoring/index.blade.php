@@ -250,7 +250,7 @@
                                                           x-text="log.is_zone_active ? 'Referal Aktif' : 'Zona Disable'"></span>
                                                     <span x-show="log.has_visual_lock"
                                                           class="text-[10px] font-bold px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200"
-                                                          :title="'Ciri visual terkunci sejak ' + (log.first_entered_at || 'pertama masuk')">
+                                                          :title="'Ciri visual terkunci sejak ' + (log.first_entered_at || 'pertama masuk') + ' (otomatis reset saat monitoring dihentikan)'">
                                                         🔒 Ciri Terkunci
                                                     </span>
                                                 </div>

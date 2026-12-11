@@ -71,7 +71,7 @@
                             </h3>
                             <p class="text-sm text-gray-600 leading-relaxed">
                                 @if($aktivasiHariIni->is_active)
-                                    Zona kerja Anda sudah aktif hari ini (dikonfirmasi pukul <strong>{{ $aktivasiHariIni->activated_at ? $aktivasiHariIni->activated_at->format('H:i:s') : '-' }}</strong>). Saat Anda pertama kali masuk ke zona, sistem otomatis menyimpan ciri-ciri visual Anda hari ini agar zona tidak mendeteksi orang lain.
+                                    Zona kerja Anda sudah aktif hari ini (dikonfirmasi pukul <strong>{{ $aktivasiHariIni->activated_at ? $aktivasiHariIni->activated_at->format('H:i:s') : '-' }}</strong>). Saat Anda pertama kali masuk ke zona, sistem otomatis mengenali &amp; mengunci ciri-ciri penampilan Anda agar tidak mendeteksi orang lain, dan otomatis di-reset setiap kali monitoring dihentikan.
                                 @else
                                     Masukkan <strong>Kode Referal Harian</strong> di samping untuk mengonfirmasi kehadiran dan mengaktifkan zona kamera Anda. <strong>Jika tidak diinput, zona Anda akan tetap nonaktif (disable) dan kamera tidak akan mencatat kehadiran Anda hari ini.</strong>
                                 @endif
@@ -84,6 +84,13 @@
                                 <p class="text-[11px] font-bold uppercase tracking-wider text-gray-400">Kode Referal Hari Ini</p>
                                 <p class="text-2xl font-mono font-black tracking-widest text-indigo-700 mt-0.5 select-all">{{ $aktivasiHariIni->kode_referal }}</p>
                                 <p class="text-[10px] text-gray-400 mt-0.5">Ketik kode ini untuk aktivasi</p>
+                                <button type="button"
+                                        onclick="copyReferralCode(this, @js($aktivasiHariIni->kode_referal))"
+                                        class="mt-2 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg transition cursor-pointer"
+                                        aria-label="Salin kode referal">
+                                    <i data-feather="copy" class="w-3.5 h-3.5"></i>
+                                    <span>Salin Kode</span>
+                                </button>
                             </div>
 
                             @if(!$aktivasiHariIni->is_active)

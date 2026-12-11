@@ -28,7 +28,7 @@ MIN_ASPECT_RATIO = 0.30     # Minimum height / width ratio for a human body
 MAX_ASPECT_RATIO = 4.20     # Maximum height / width ratio for a human body
 MIN_ZONE_OVERLAP = 0.20     # Minimum fraction of person box overlapping the zone (or center inside)
 CONFIRM_STREAK = 2          # Consecutive positive frames required before marking 'di_meja'
-APPEARANCE_SIM_THRESHOLD = 0.58  # Minimum visual feature similarity to match the employee's daily signature
+APPEARANCE_SIM_THRESHOLD = 0.62  # Minimum visual feature similarity to match the employee's session signature
 
 # In-memory state for performance caching & temporal smoothing
 _STREAK_COUNTER = {}        # { pegawai_id: consecutive_frames_detected }
@@ -44,8 +44,33 @@ def invalidate_zone_cache():
     _CACHE["ts"] = 0.0
 
 def reset_detection_state():
-    """Call when monitoring stops so streaks reset cleanly."""
+    """Call when monitoring stops so streaks and throttles reset cleanly."""
     _STREAK_COUNTER.clear()
+    _LAST_ACTIVITY_LOG.clear()
+    _CACHE["ts"] = 0.0
+
+def reset_visual_features(db: Session):
+    """
+    Reset saved visual appearance features (ciri_visual, snapshot_wajah, first_entered_at)
+    whenever monitoring is stopped so the next session automatically recognizes the first
+    person entering each active zone (handles employees changing clothes every day).
+    Does NOT alter daily referral code activation (is_active).
+    """
+    rows = db.query(ZonaAktivasiHarian).filter(
+        (ZonaAktivasiHarian.ciri_visual.isnot(None)) |
+        (ZonaAktivasiHarian.snapshot_wajah.isnot(None)) |
+        (ZonaAktivasiHarian.first_entered_at.isnot(None))
+    ).all()
+    now = datetime.datetime.now()
+    reset_count = 0
+    for row in rows:
+        row.ciri_visual = None
+        row.snapshot_wajah = None
+        row.first_entered_at = None
+        row.updated_at = now
+        reset_count += 1
+    reset_detection_state()
+    return reset_count
 
 
 # ─── COLORS ──────────────────────────────────────────────────────────────────
@@ -68,57 +93,89 @@ def get_bgr(idx):  return SLOT_COLORS_BGR[idx % len(SLOT_COLORS_BGR)]
 def get_hex(idx):  return SLOT_COLORS_HEX[idx % len(SLOT_COLORS_HEX)]
 
 
-# ─── DAILY APPEARANCE FEATURE EXTRACTION & MATCHING ──────────────────────────
+# ─── SESSION APPEARANCE FEATURE EXTRACTION & MATCHING ────────────────────────
+def _norm_hist_l1(hist):
+    arr = hist.flatten().astype(np.float32)
+    total = float(arr.sum())
+    if total > 1e-6:
+        arr = arr / total
+    return [round(float(v), 5) for v in arr.tolist()]
+
+
+def _bhattacharyya_sim(p_list, q_list):
+    p = np.array(p_list, dtype=np.float32)
+    q = np.array(q_list, dtype=np.float32)
+    if p.size == 0 or p.size != q.size:
+        return 1.0
+    ps = float(p.sum())
+    qs = float(q.sum())
+    if ps < 1e-6 or qs < 1e-6:
+        return 1.0
+    p = np.clip(p / ps, 0.0, 1.0)
+    q = np.clip(q / qs, 0.0, 1.0)
+    return float(np.clip(np.sum(np.sqrt(p * q)), 0.0, 1.0))
+
+
 def extract_person_features(frame, x1, y1, x2, y2):
     """
-    Extract daily visual appearance features (ciri-ciri karyawan) when entering the zone:
-    - Upper-body / clothing & head-shoulder HSV color histogram (normalized)
-    - Lower-body / torso HSV color histogram
-    - Mean BGR color of upper torso & body aspect ratio
+    Extract visual appearance features (ciri-ciri karyawan) when first entering the zone:
+    - Head/hair region (5%-28% height, central 50% width): normalized HSV histogram
+    - Shirt / upper-torso region (25%-62% height, central 60% width): normalized HSV histogram + CIE Lab mean
+    - Lower-torso region (58%-90% height, central 60% width): normalized HSV histogram
+    Each sub-histogram is independently L1-normalized so clothing color is not overshadowed by brightness.
     """
     h, w = frame.shape[:2]
     cx1, cy1 = max(0, int(x1)), max(0, int(y1))
     cx2, cy2 = min(w, int(x2)), min(h, int(y2))
     crop = frame[cy1:cy2, cx1:cx2]
-    if crop.size == 0 or crop.shape[0] < 12 or crop.shape[1] < 12:
+    if crop.size == 0 or crop.shape[0] < 16 or crop.shape[1] < 16:
         return None
 
     ch, cw = crop.shape[:2]
-    # Focus on central 70% horizontally to exclude background around the person
-    mx1 = int(cw * 0.15)
-    mx2 = max(mx1 + 4, int(cw * 0.85))
 
-    # Upper region (head + shoulders + shirt: 10% to 55% height)
-    uy1, uy2 = int(ch * 0.10), max(int(ch * 0.10) + 4, int(ch * 0.55))
-    upper_roi = crop[uy1:uy2, mx1:mx2]
+    # Head/hair region: central 50% width, 5%-28% height
+    hx1, hx2 = int(cw * 0.25), max(int(cw * 0.25) + 4, int(cw * 0.75))
+    hy1, hy2 = int(ch * 0.05), max(int(ch * 0.05) + 4, int(ch * 0.28))
+    head_roi = crop[hy1:hy2, hx1:hx2]
 
-    # Mid-lower region (55% to 90% height)
-    ly1, ly2 = int(ch * 0.50), max(int(ch * 0.50) + 4, int(ch * 0.90))
+    # Shirt / upper-torso region: central 60% width, 25%-62% height
+    mx1, mx2 = int(cw * 0.20), max(int(cw * 0.20) + 4, int(cw * 0.80))
+    sy1, sy2 = int(ch * 0.25), max(int(ch * 0.25) + 4, int(ch * 0.62))
+    shirt_roi = crop[sy1:sy2, mx1:mx2]
+
+    # Lower-torso region: central 60% width, 58%-90% height
+    ly1, ly2 = int(ch * 0.58), max(int(ch * 0.58) + 4, int(ch * 0.90))
     lower_roi = crop[ly1:ly2, mx1:mx2]
 
-    if upper_roi.size == 0:
-        upper_roi = crop
+    if head_roi.size == 0:
+        head_roi = crop
+    if shirt_roi.size == 0:
+        shirt_roi = crop
     if lower_roi.size == 0:
         lower_roi = crop
 
-    hsv_upper = cv2.cvtColor(upper_roi, cv2.COLOR_BGR2HSV)
+    hsv_head = cv2.cvtColor(head_roi, cv2.COLOR_BGR2HSV)
+    hsv_shirt = cv2.cvtColor(shirt_roi, cv2.COLOR_BGR2HSV)
     hsv_lower = cv2.cvtColor(lower_roi, cv2.COLOR_BGR2HSV)
+    lab_shirt = cv2.cvtColor(shirt_roi, cv2.COLOR_BGR2LAB)
 
-    # 8x4 Hue-Saturation histogram + 4 Value bins for upper and lower body
-    hist_u_hs = cv2.calcHist([hsv_upper], [0, 1], None, [8, 4], [0, 180, 0, 256]).flatten()
-    hist_u_v = cv2.calcHist([hsv_upper], [2], None, [4], [0, 256]).flatten()
-    hist_l_hs = cv2.calcHist([hsv_lower], [0, 1], None, [8, 4], [0, 180, 0, 256]).flatten()
+    # 3D HxSxV histogram for shirt cleanly separates both colors (red vs blue) and neutrals (white vs black)
+    shirt_hsv = _norm_hist_l1(cv2.calcHist([hsv_shirt], [0, 1, 2], None, [8, 3, 3], [0, 180, 0, 256, 0, 256]))
+    head_hs   = _norm_hist_l1(cv2.calcHist([hsv_head], [0, 1], None, [8, 4], [0, 180, 0, 256]))
+    head_v    = _norm_hist_l1(cv2.calcHist([hsv_head], [2], None, [4], [0, 256]))
+    lower_hsv = _norm_hist_l1(cv2.calcHist([hsv_lower], [0, 1, 2], None, [6, 3, 3], [0, 180, 0, 256, 0, 256]))
 
-    vec = np.concatenate([hist_u_hs * 1.4, hist_u_v * 0.8, hist_l_hs * 1.0]).astype(np.float32)
-    norm = float(np.linalg.norm(vec))
-    if norm > 1e-6:
-        vec = vec / norm
-
-    mean_bgr = [round(float(v), 1) for v in upper_roi.mean(axis=(0, 1)).tolist()]
+    shirt_lab = [round(float(v), 2) for v in lab_shirt.mean(axis=(0, 1)).tolist()]
+    mean_bgr = [round(float(v), 1) for v in shirt_roi.mean(axis=(0, 1)).tolist()]
     aspect = round(float(ch) / max(1.0, float(cw)), 3)
 
     return {
-        "hist": [round(float(v), 5) for v in vec.tolist()],
+        "v": 3,
+        "shirt_hsv": shirt_hsv,
+        "shirt_lab": shirt_lab,
+        "head_hs": head_hs,
+        "head_v": head_v,
+        "lower_hsv": lower_hsv,
         "mean_bgr": mean_bgr,
         "aspect": aspect,
         "captured_at": datetime.datetime.now().strftime("%H:%M:%S"),
@@ -142,13 +199,43 @@ def make_person_thumbnail_b64(frame, x1, y1, x2, y2):
 
 def compare_person_features(saved_json_str, current_feat):
     """
-    Compare stored daily visual signature against currently detected person in the zone.
+    Compare stored session visual signature against currently detected person in the zone.
     Returns similarity score in [0.0, 1.0].
     """
     if not saved_json_str or not current_feat:
         return 1.0
     try:
         saved = json.loads(saved_json_str) if isinstance(saved_json_str, str) else saved_json_str
+
+        # V3 multi-region 3D HSV Bhattacharyya + CIE Lab color similarity
+        if saved.get("v") == 3 and current_feat.get("v") == 3:
+            sim_shirt_hsv = _bhattacharyya_sim(saved.get("shirt_hsv", []), current_feat.get("shirt_hsv", []))
+            sim_head = (
+                0.65 * _bhattacharyya_sim(saved.get("head_hs", []), current_feat.get("head_hs", [])) +
+                0.35 * _bhattacharyya_sim(saved.get("head_v", []),  current_feat.get("head_v", []))
+            )
+            sim_lower = _bhattacharyya_sim(saved.get("lower_hsv", []), current_feat.get("lower_hsv", []))
+
+            lab1 = saved.get("shirt_lab")
+            lab2 = current_feat.get("shirt_lab")
+            if lab1 and lab2 and len(lab1) == 3 and len(lab2) == 3:
+                dL = (float(lab1[0]) - float(lab2[0])) * 0.85
+                da = (float(lab1[1]) - float(lab2[1])) * 1.25
+                db = (float(lab1[2]) - float(lab2[2])) * 1.25
+                dist = float(np.sqrt(dL * dL + da * da + db * db))
+                sim_lab = float(np.exp(-dist / 45.0))
+            else:
+                sim_lab = sim_shirt_hsv
+
+            score = (
+                0.45 * sim_shirt_hsv +
+                0.25 * sim_lab +
+                0.15 * sim_head +
+                0.15 * sim_lower
+            )
+            return max(0.0, min(1.0, float(score)))
+
+        # Legacy V1 fallback (cosine similarity)
         h1 = np.array(saved.get("hist", []), dtype=np.float32)
         h2 = np.array(current_feat.get("hist", []), dtype=np.float32)
         if h1.size == 0 or h1.size != h2.size:
@@ -208,9 +295,10 @@ def box_zone_overlap_ratio(bx1_pct, by1_pct, bx2_pct, by2_pct, z):
     return inter_area / min(box_area, zone_area)
 
 
-def match_zone_box(bx1_pct, by1_pct, bx2_pct, by2_pct, zones):
+def match_zone_box_with_score(bx1_pct, by1_pct, bx2_pct, by2_pct, zones):
     """
     Match a detected person box (in % coordinates) to the best configured zone.
+    Returns (best_zone, best_score).
     Requires either the person's torso center to be inside the zone OR significant
     bounding-box overlap (>= MIN_ZONE_OVERLAP).
     """
@@ -239,6 +327,12 @@ def match_zone_box(bx1_pct, by1_pct, bx2_pct, by2_pct, zones):
             best_score = score
             best_zone = z
 
+    return best_zone, best_score
+
+
+def match_zone_box(bx1_pct, by1_pct, bx2_pct, by2_pct, zones):
+    """Backward-compatible wrapper returning only the matched zone."""
+    best_zone, _ = match_zone_box_with_score(bx1_pct, by1_pct, bx2_pct, by2_pct, zones)
     return best_zone
 
 
@@ -381,7 +475,7 @@ def process_frame_zone(db: Session, frame):
     aktivasi_map = {a.pegawai_id: a for a in aktivasi_rows}
 
     raw_detected_pegawai_ids = set()
-    first_entry_candidates = {}  # { pegawai_id: (x1, y1, x2, y2, feat) }
+    first_entry_candidates = {}  # { pegawai_id: (match_score, x1, y1, x2, y2, feat) }
     detections = []
     boxes_to_draw = []
 
@@ -410,7 +504,7 @@ def process_frame_zone(db: Session, frame):
             bx2_pct = (x2 / w) * 100.0
             by2_pct = (y2 / h) * 100.0
 
-            matched_zone = match_zone_box(bx1_pct, by1_pct, bx2_pct, by2_pct, zones)
+            matched_zone, match_score = match_zone_box_with_score(bx1_pct, by1_pct, bx2_pct, by2_pct, zones)
 
             if matched_zone:
                 pegawai_id = matched_zone.pegawai_id
@@ -471,7 +565,9 @@ def process_frame_zone(db: Session, frame):
                 else:
                     sim_score = 1.0
                     if current_feat:
-                        first_entry_candidates[pegawai_id] = (x1, y1, x2, y2, current_feat)
+                        prev_cand = first_entry_candidates.get(pegawai_id)
+                        if prev_cand is None or match_score > prev_cand[0]:
+                            first_entry_candidates[pegawai_id] = (match_score, x1, y1, x2, y2, current_feat)
 
                 # Validated employee in active zone
                 color = get_bgr(zone_idx)
@@ -538,12 +634,13 @@ def process_frame_zone(db: Session, frame):
         is_confirmed = is_zone_enabled and (_STREAK_COUNTER[pegawai_id] >= CONFIRM_STREAK)
         if is_confirmed:
             confirmed_pegawai_ids.add(pegawai_id)
-            # Lock daily visual features on first confirmed entry into the zone today
+            # Lock session visual features on first confirmed entry into the zone
             if akt and not akt.ciri_visual and pegawai_id in first_entry_candidates:
-                cx1, cy1, cx2, cy2, feat = first_entry_candidates[pegawai_id]
+                _, cx1, cy1, cx2, cy2, feat = first_entry_candidates[pegawai_id]
                 akt.ciri_visual = json.dumps(feat)
                 akt.snapshot_wajah = make_person_thumbnail_b64(frame, cx1, cy1, cx2, cy2)
                 akt.first_entered_at = current_time
+                akt.updated_at = current_time
 
         _update_monitoring(db, pegawai_id, is_confirmed, current_time, today, is_zone_enabled=is_zone_enabled)
 
@@ -646,6 +743,7 @@ def process_frame_zone_simulated(db: Session, frame):
                     akt.ciri_visual = json.dumps(feat)
                     akt.snapshot_wajah = make_person_thumbnail_b64(frame, det_x1, det_y1, det_x2, det_y2)
                     akt.first_entered_at = current_time
+                    akt.updated_at = current_time
 
             tag = f"{first_name} [TERKUNCI] (99%)"
             (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.50, 2)

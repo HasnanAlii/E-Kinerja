@@ -2,7 +2,7 @@
 function monitoringApp() {
     return {
         isCameraOpen: false, isSimulating: false, isFullscreen: false, stream: null, liveCount: 0, cameraInterval: null,
-        isProcessingFrame: false,
+        isProcessingFrame: false, monitorSessionId: null, frameAbortController: null,
         zonesList: [], latestDetections: [],
         detectionLogs: [], hasZonas: false,
         zoneWarningOpen: false,
@@ -105,6 +105,21 @@ function monitoringApp() {
                             existing.status = log.status_raw;
                         });
                         this.detectionLogs = d;
+                        // Sync visual lock & referral activation flags onto zonesList
+                        if (Array.isArray(this.zonesList) && this.zonesList.length > 0) {
+                            const logMap = {};
+                            d.forEach(l => { logMap[l.pegawai_id] = l; });
+                            this.zonesList.forEach(z => {
+                                const l = logMap[z.pegawai_id];
+                                if (l) {
+                                    z.is_zone_active = !!l.is_zone_active;
+                                    z.has_visual_lock = !!l.has_visual_lock;
+                                }
+                            });
+                            if (this.isCameraOpen && !this.isSimulating) {
+                                this.drawOverlay();
+                            }
+                        }
                         if (this.infoLog) {
                             const updated = d.find(x => x.pegawai_id === this.infoLog.pegawai_id);
                             if (updated) this.infoLog = updated;
@@ -198,30 +213,46 @@ function monitoringApp() {
             }
 
             localStorage.setItem('cctv_monitoring_active', '1');
+            const beginBackendSession = async (simulateMode) => {
+                try {
+                    const res = await fetch('http://localhost:5000/api/start-monitoring', {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ simulate: simulateMode, resume: !!isAutoResume })
+                    }).then(r => r.json());
+                    if (res && typeof res.session_id !== 'undefined') {
+                        this.monitorSessionId = res.session_id;
+                    }
+                    if (!isAutoResume) {
+                        (this.zonesList || []).forEach(z => { z.has_visual_lock = false; });
+                        this.fetchLogs();
+                    }
+                } catch (e) {}
+            };
+
             navigator.mediaDevices.getUserMedia({
                 video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }
             })
-                .then(s => {
+                .then(async s => {
                     this.stream = s;
                     this.isSimulating = false;
                     this.isCameraOpen = true;
-                    fetch('http://localhost:5000/api/start-monitoring', {
-                        method: 'POST', headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ simulate: false })
-                    }).catch(() => {});
+                    await beginBackendSession(false);
+                    if (!this.isCameraOpen) {
+                        s.getTracks().forEach(t => t.stop());
+                        return;
+                    }
                     const video = this.$refs.videoElement;
                     video.srcObject = s;
                     video.onloadedmetadata = () => {
+                        if (!this.isCameraOpen) return;
                         this.drawOverlay();
                         this.loopCapture();
                     };
-                }).catch(() => {
+                }).catch(async () => {
                     this.isSimulating = true;
                     this.isCameraOpen = true;
-                    fetch('http://localhost:5000/api/start-monitoring', {
-                        method: 'POST', headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ simulate: true })
-                    }).catch(() => {});
+                    await beginBackendSession(true);
+                    if (!this.isCameraOpen) return;
                     this.startSimulation();
                 });
         },
@@ -260,14 +291,42 @@ function monitoringApp() {
             runSim();
         },
         sendFrame(dataUrl, sim) {
+            if (!this.isCameraOpen) return;
             this.isProcessingFrame = true;
+            if (this.frameAbortController) {
+                try { this.frameAbortController.abort(); } catch (e) {}
+            }
+            const controller = new AbortController();
+            this.frameAbortController = controller;
+            const payload = { image: dataUrl, simulate: sim, include_image: sim };
+            if (this.monitorSessionId !== null) {
+                payload.session_id = this.monitorSessionId;
+            }
             fetch('http://localhost:5000/api/process-frame', {
                 method:'POST', headers:{'Content-Type':'application/json'},
-                body: JSON.stringify({ image: dataUrl, simulate: sim, include_image: sim })
+                body: JSON.stringify(payload),
+                signal: controller.signal
             }).then(r=>r.json()).then(d => {
+                if (!this.isCameraOpen || d.stopped) return;
                 if (d.success) {
                     this.liveCount = d.detected_count || 0;
                     this.latestDetections = d.detections || [];
+                    if (d.zone_states && Array.isArray(this.zonesList)) {
+                        let lockChanged = false;
+                        this.zonesList.forEach(z => {
+                            const st = d.zone_states[String(z.pegawai_id)];
+                            if (st) {
+                                if (!!z.has_visual_lock !== !!st.has_visual_lock) {
+                                    lockChanged = true;
+                                }
+                                z.is_zone_active = !!st.is_zone_active;
+                                z.has_visual_lock = !!st.has_visual_lock;
+                            }
+                        });
+                        if (lockChanged) {
+                            this.fetchLogs();
+                        }
+                    }
                     if (sim && d.annotated_image) {
                         this.$refs.annotatedImg.src = d.annotated_image;
                     } else {
@@ -275,6 +334,9 @@ function monitoringApp() {
                     }
                 }
             }).catch(()=>{}).finally(() => {
+                if (this.frameAbortController === controller) {
+                    this.frameAbortController = null;
+                }
                 this.isProcessingFrame = false;
                 if (this.isCameraOpen) {
                     this.cameraInterval = setTimeout(() => {
@@ -365,6 +427,12 @@ function monitoringApp() {
             localStorage.removeItem('cctv_monitoring_active');
             this.isCameraOpen = false;
             this.isSimulating = false;
+            this.monitorSessionId = null;
+            if (this.frameAbortController) {
+                try { this.frameAbortController.abort(); } catch (e) {}
+                this.frameAbortController = null;
+            }
+            this.isProcessingFrame = false;
             if (this.cameraInterval) { clearTimeout(this.cameraInterval); clearInterval(this.cameraInterval); this.cameraInterval = null; }
             if (this.stream) { this.stream.getTracks().forEach(t=>t.stop()); this.stream = null; }
             if (this.$refs.videoElement) this.$refs.videoElement.srcObject = null;
@@ -375,17 +443,22 @@ function monitoringApp() {
             }
             this.liveCount = 0;
             this.latestDetections = [];
+            (this.zonesList || []).forEach(z => { z.has_visual_lock = false; });
 
-            // Reset status CCTV di backend agar kembali ke 'belum_terdeteksi'
+            // Reset status CCTV & ciri visual di backend agar sesi berikutnya mengenali orang pertama yang masuk zona
             fetch('http://localhost:5000/api/stop-monitoring', { method: 'POST' })
                 .then(r => r.json())
                 .then(() => {
                     this.durationMap = {};
+                    this.checkZonas();
                     this.fetchLogs();
+                    this.fetchStats();
                 })
                 .catch(() => {
                     this.durationMap = {};
+                    this.checkZonas();
                     this.fetchLogs();
+                    this.fetchStats();
                 });
         }
     };
